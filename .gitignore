@@ -1,0 +1,7 @@
+# Test files, created on the first run
+data/
+
+# Results, overwritten by each run
+benchmark_results/
+
+__pycache__/

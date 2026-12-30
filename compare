@@ -1,0 +1,307 @@
+#!/usr/bin/env python3
+"""Benchmark two or more terminals against each other and print the results.
+
+Run it from a terminal that is not being tested. Keep the test windows visible
+and uncovered while it works: some terminals run at a very different speed when
+hidden.
+"""
+import argparse
+import contextlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from statistics import median
+
+ROOT = Path(__file__).resolve().parent
+RESULTS = ROOT / "benchmark_results"
+STARTUP = "Startup and exit"
+TESTS = [
+    ("1_plain", "Plain ASCII"),
+    ("2_color", "Truecolor"),
+    ("3_unicode", "Unicode"),
+    ("4_longlines", "Long lines"),
+    ("5_tui", "Full-screen redraws"),
+]
+
+RAM_IDLE = "RAM when idle"
+RAM_AFTER = "RAM after tests"
+CPU = "CPU time in tests"
+SETTLE_SECONDS = 3
+
+# Each entry starts a separate process. "size" is left out where the terminal
+# has no option for it, and the other terminals are then matched to that one.
+# "restore" is a file in ~/.config that a test run would otherwise overwrite.
+TERMINALS = {
+    "boxxy-mini": {
+        "launch": ["boxxy-mini", "--instance", "bench"],
+        "run": ["-e"],
+    },
+    "ghostty": {
+        "launch": ["ghostty", "--gtk-single-instance=false"],
+        "size": ["--window-width={cols}", "--window-height={rows}"],
+        "run": ["-e"],
+    },
+    "kitty": {
+        "launch": ["kitty", "-o", "remember_window_size=no", "-o", "confirm_os_window_close=0"],
+        "size": ["-o", "initial_window_width={cols}c", "-o", "initial_window_height={rows}c"],
+        "run": [],
+    },
+    "alacritty": {
+        "launch": ["alacritty"],
+        "size": ["-o", "window.dimensions.columns={cols}", "-o", "window.dimensions.lines={rows}"],
+        "run": ["-e"],
+    },
+    "ptyxis": {
+        "launch": ["ptyxis", "--standalone"],
+        "restore": "org.gnome.Ptyxis/session.gvariant",
+        "run": ["--"],
+    },
+}
+
+
+@contextlib.contextmanager
+def restored_files(names):
+    config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    paths = [config / TERMINALS[n]["restore"] for n in names if "restore" in TERMINALS[n]]
+    saved = {path: path.read_bytes() for path in paths if path.exists()}
+    try:
+        yield
+    finally:
+        for path, content in saved.items():
+            path.write_bytes(content)
+
+
+def version(name):
+    result = subprocess.run([name, "--version"], capture_output=True, text=True)
+    lines = result.stdout.strip().splitlines()
+    return lines[0] if lines else f"{name} (unknown version)"
+
+
+def command(name, program, size=None):
+    terminal = TERMINALS[name]
+    args = list(terminal["launch"])
+    if size and "size" in terminal:
+        args += [a.format(cols=size[0], rows=size[1]) for a in terminal["size"]]
+    return args + terminal["run"] + program
+
+
+def run_inside(name, script, size=None, timeout=900):
+    """Run a shell script in a new window and return what it writes to $OUT."""
+    with tempfile.TemporaryDirectory() as tmp:
+        out, done, wrapper = Path(tmp, "out"), Path(tmp, "done"), Path(tmp, "run.sh")
+        # The pause lets the window reach its final size first.
+        # It is a file because Ptyxis replaces "$$" in the arguments it is given.
+        wrapper.write_text(
+            f'sleep 0.5; OUT="$1"; ( {script} ); echo $? > "$2.tmp"; mv "$2.tmp" "$2"\n')
+        program = ["bash", str(wrapper), str(out), str(done)]
+        with open(Path(tmp, "log"), "w+") as log:
+            process = subprocess.Popen(command(name, program, size), stdout=log, stderr=log)
+            deadline = time.monotonic() + timeout
+            exited = None
+            while not done.exists():
+                now = time.monotonic()
+                if process.poll() is not None and exited is None:
+                    exited = now
+                if now > deadline or (exited and now - exited > 5):
+                    process.terminate()
+                    log.seek(0)
+                    sys.exit(f"{name} closed or timed out before finishing.\n{log.read()[-1500:]}")
+                time.sleep(0.1)
+            try:
+                process.wait(10)
+            except subprocess.TimeoutExpired:
+                process.terminate()
+                process.wait()
+        status = done.read_text().strip()
+        if status != "0":
+            details = out.read_text() if out.exists() else ""
+            sys.exit(f"The test inside {name} failed with exit code {status}.\n{details}".rstrip())
+        return out.read_text() if out.exists() else ""
+
+
+def probe(name, size=None):
+    rows, cols = run_inside(name, 'stty size < /dev/tty > "$OUT"', size, timeout=20).split()
+    return int(cols), int(rows)
+
+
+def match_sizes(names, wanted):
+    """Return the size to request from each terminal, and the size it gives."""
+    fixed = [n for n in names if "size" not in TERMINALS[n]]
+    actual = {n: probe(n) for n in fixed}
+    target = actual[fixed[0]] if fixed else wanted
+    request = {n: None for n in fixed}
+    for name in names:
+        if name in fixed:
+            continue
+        ask = target
+        for _ in range(4):
+            got = probe(name, ask)
+            request[name], actual[name] = ask, got
+            if got == target:
+                break
+            ask = tuple(max(10, a + t - g) for a, t, g in zip(ask, target, got))
+    return request, actual
+
+
+def run_suite(name, label, size):
+    """Run all tests in one window and return the terminal's RAM and CPU use."""
+    usage = f"python3 '{ROOT}/usage.py' {os.getpid()} $$ {SETTLE_SECONDS} >> \"$OUT\" 2>&1"
+    text = run_inside(name, f"{usage} && '{ROOT}/run_suite.sh' {label} && {usage}", size)
+    idle, after = (json.loads(line) for line in text.splitlines())
+    (RESULTS / f"{label}_usage.json").write_text(json.dumps({"idle": idle, "after": after}, indent=2))
+    return {
+        RAM_IDLE: idle["pss_bytes"] / 1e6,
+        RAM_AFTER: after["pss_bytes"] / 1e6,
+        CPU: after["cpu_before_settling"] - idle["cpu_after_settling"],
+    }
+
+
+def wall_times(result):
+    if "times" in result:  # hyperfine 1.x
+        return result["times"]
+    return [m["time_wall_clock"]["value"] for m in result["measurements"]]
+
+
+def read_results(path):
+    return [wall_times(r) for r in json.loads(path.read_text())["results"]]
+
+
+def measure_startup(names, request, runs):
+    path = RESULTS / "startup.json"
+    args = ["hyperfine", "-N", "--warmup", "2", "--runs", str(runs), "--export-json", str(path)]
+    for name in names:
+        args += ["-n", name, " ".join(command(name, ["true"], request[name]))]
+    result = subprocess.run(args, capture_output=True, text=True)
+    if result.returncode:
+        sys.exit(f"The startup test failed.\n{result.stderr[-1500:]}")
+    return dict(zip(names, read_results(path)))
+
+
+def verdict(rounds):
+    """Name a winner only if it leads in every round and by at least 5%."""
+    totals = {n: median(t for r in rs for t in r) for n, rs in rounds.items()}
+    best, second = sorted(totals, key=totals.get)[:2]
+    leads = all(
+        median(mine) < median(theirs)
+        for name in rounds if name != best
+        for mine, theirs in zip(rounds[best], rounds[name])
+    )
+    ratio = totals[second] / totals[best]
+    return f"{best} ({ratio:.2f}x)" if leads and ratio >= 1.05 else "too close to call"
+
+
+def print_unstable(data):
+    for label, rounds in data.items():
+        for name, times in rounds.items():
+            medians = [median(r) for r in times]
+            if max(medians) > 1.5 * min(medians):
+                shown = ", ".join(f"{m * 1000:.0f} ms" for m in medians)
+                print(f"WARNING: {name} was unstable in {label}: {shown}. "
+                      "Was its window covered in some rounds?")
+
+
+def print_table(names, data, first, best, show):
+    rows = [[first, *names, f"{best} (vs next)"]]
+    for label, rounds in data.items():
+        cells = []
+        for name in names:
+            values = [v for r in rounds[name] for v in r]
+            cells.append(show(label, median(values), min(values), max(values)))
+        rows.append([label, *cells, verdict(rounds)])
+    widths = [max(map(len, column)) for column in zip(*rows)]
+    rows.insert(1, ["-" * w for w in widths])
+    for row in rows:
+        print("| " + " | ".join(c.ljust(w) for c, w in zip(row, widths)) + " |")
+
+
+def show_time(_, middle, low, high):
+    return f"{middle * 1000:.0f} ms ({low * 1000:.0f}-{high * 1000:.0f})"
+
+
+def show_usage(label, middle, low, high):
+    if label == CPU:
+        return f"{middle:.1f} s ({low:.1f}-{high:.1f})"
+    return f"{middle:.0f} MB ({low:.0f}-{high:.0f})"
+
+
+def parse_size(text):
+    match = re.fullmatch(r"(\d+)x(\d+)", text)
+    if not match:
+        raise argparse.ArgumentTypeError("use COLSxROWS, such as 120x35")
+    return int(match[1]), int(match[2])
+
+
+def positive(text):
+    if not text.isdigit() or int(text) < 1:
+        raise argparse.ArgumentTypeError("use a whole number of 1 or more")
+    return int(text)
+
+
+def compare(names, args):
+    print("Matching window sizes...", flush=True)
+    request, actual = match_sizes(names, args.size)
+    data = {label: {n: [] for n in names} for label in [STARTUP, *(t[1] for t in TESTS)]}
+    usage = {label: {n: [] for n in names} for label in (RAM_IDLE, RAM_AFTER, CPU)}
+
+    for number in range(1, args.rounds + 1):
+        order = names if number % 2 else names[::-1]
+        for name in order:
+            print(f"Round {number}/{args.rounds}: {name}", flush=True)
+            label = f"{name}_r{number}"
+            for measure, value in run_suite(name, label, request[name]).items():
+                usage[measure][name].append([value])
+            size = json.loads((RESULTS / f"{label}_meta.json").read_text())["size"]
+            actual[name] = parse_size(size)
+            for suffix, test in TESTS:
+                data[test][name] += read_results(RESULTS / f"{label}_{suffix}.json")
+        print(f"Round {number}/{args.rounds}: startup", flush=True)
+        for name, times in measure_startup(order, request, args.startup_runs).items():
+            data[STARTUP][name].append(times)
+
+    print("\nVersions: " + ", ".join(version(n) for n in names))
+    print("Window sizes: " + ", ".join(f"{n} {c}x{r}" for n, (c, r) in actual.items()))
+    if len(set(actual.values())) > 1:
+        print("WARNING: window sizes differ, so this is not a fair comparison.")
+    print()
+    print_table(names, data, "Speed", "Fastest", show_time)
+    print()
+    print_table(names, usage, "Usage", "Lowest", show_usage)
+    print("\nMedian (min-max). Lower is better.")
+    print_unstable(data)
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("terminals", nargs="+", choices=TERMINALS, metavar="terminal",
+                        help=", ".join(TERMINALS))
+    parser.add_argument("--rounds", type=positive, default=2, help="default: 2")
+    parser.add_argument("--startup-runs", type=positive, default=10,
+                        help="launches per terminal in each round (default: 10)")
+    parser.add_argument("--size", type=parse_size, default=(120, 35), metavar="COLSxROWS",
+                        help="window size, unless a chosen terminal cannot be resized (default: 120x35)")
+    args = parser.parse_args()
+
+    names = list(dict.fromkeys(args.terminals))
+    if len(names) < 2:
+        parser.error("choose at least two different terminals")
+    for program in ["hyperfine", *names]:
+        if not shutil.which(program):
+            sys.exit(f"{program} is not installed.")
+    RESULTS.mkdir(exist_ok=True)
+
+    with restored_files(names):
+        compare(names, args)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit("\nStopped.")
